@@ -9039,6 +9039,7 @@
     var xmlhttp = new XMLHttpRequest();
     xmlhttp.keySession = event.target;
     xmlhttp.open("POST", licenseUrl);
+    xmlhttp.responseType = "arraybuffer";
     xmlhttp.onreadystatechange = function() {
       if (xmlhttp.readyState == 4) {
         var license = new Uint8Array(xmlhttp.response);
@@ -9145,9 +9146,10 @@
     var url = licenseUrl;
     if (type == "license-renewal")
       url = renewalUrl;
-    xmlhttp = new XMLHttpRequest();
+    var xmlhttp = new XMLHttpRequest();
     xmlhttp.keySession = keySession;
     xmlhttp.open('POST', url);
+    xmlhttp.responseType = 'arraybuffer';
     xmlhttp.onreadystatechange = function() {
       if (xmlhttp.readyState == 4)
         handleMessageResponse(xmlhttp.keySession, xmlhttp.response);
@@ -9210,7 +9212,8 @@
   var mediaKeys;
 
   // See the previous examples for implementations of these functions.
-  // createSupportedKeySystem() additionally sets persistentState: "required" in each options dictionary.
+  // createSupportedKeySystem() additionally sets persistentState: "required" and
+  // sessionTypes: ["persistent-license"] in each options dictionary.
   function createSupportedKeySystem() { ... }
   function sendMessage(message, keySession) { ... }
   function handleMessage(event) { ... }
