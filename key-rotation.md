@@ -44,13 +44,13 @@ The delivery of Root Key varies depending on the platform and key system. Common
 
 ## Issues with the Current EME spec
 
-EME currently doesn’t support embedded keys because it prohibits providing `Initialization Data` (PSSH) to the CDM except to generate a license request. To support this feature, EME must allow for initialization data to be provided to the CDM without generating a key request. See [https://github.com/w3c/encrypted-media/issues/41](https://github.com/w3c/encrypted-media/issues/41).
+Historically, EME's primary license-acquisition flow (`generateRequest()`) was designed around generating an outbound license request rather than consuming embedded keys directly (see [Issue #41](https://github.com/w3c/encrypted-media/issues/41)):
 
-Here is a non-exhaustive list of definitions and algorithms that’s incompatible with embedded keys:
+* [**Key**](https://w3c.github.io/encrypted-media/#dfn-key-s): … key refers to a decryption key that can be used to decrypt blocks within media data… Such keys **MUST only be provided to the CDM via an `update()` call**.
+* [**Initialization Data**](https://w3c.github.io/encrypted-media/#dfn-initialization-data): Initialization Data is a generic term for container-specific data that is used by a [CDM](https://w3c.github.io/encrypted-media/#dfn-cdm) **to generate a license request**.
+* [**generateRequest()**](https://w3c.github.io/encrypted-media/#dom-mediakeysession-generaterequest): Generates a license request based on the `initData`. A [message](https://w3c.github.io/encrypted-media/#dfn-message) of type "[`license-request`](https://w3c.github.io/encrypted-media/#dom-mediakeymessagetype-license-request)" or "[`individualization-request`](https://w3c.github.io/encrypted-media/#dom-mediakeymessagetype-individualization-request)" **will always be queued** if the algorithm succeeds and the promise is resolved.
 
-* [**Key**](https://www.w3.org/TR/encrypted-media-2/#dfn-key-s): … key refers to a decryption key that can be used to decrypt blocks within media data… Such keys **MUST only be provided to the CDM via an update() call**.  
-* [**Initialization Data**](https://www.w3.org/TR/encrypted-media-2/#dfn-initialization-data): Initialization Data is a generic term for container-specific data that is used by a [CDM](https://www.w3.org/TR/encrypted-media-2/#dfn-cdm) **to generate a license request**.  
-* [**generateRequest()**](https://www.w3.org/TR/encrypted-media-2/#dom-mediakeysession-generaterequest)**:** Generates a license request based on the initData. A [message](https://www.w3.org/TR/encrypted-media-2/#dfn-message) of type "[license-request](https://www.w3.org/TR/encrypted-media-2/#dom-mediakeymessagetype-license-request)" or "[individualization-request](https://www.w3.org/TR/encrypted-media-2/#dom-mediakeymessagetype-individualization-request)" **will always be queued** if the algorithm succeeds and the promise is resolved.
+Because `generateRequest()` cannot provide decryption keys to the CDM without triggering a license request, embedded keys fit naturally into `MediaKeySession.update()` instead. However, `update()`'s existing prose frequently refers to its `response` parameter as a server response or license, leaving unclear whether unsolicited Key System-specific messages containing embedded keys are intended to be passed without a preceding `message` event.
 
 ## Previous Discussions
 
@@ -71,16 +71,19 @@ Nearly a decade ago, around 2015, the EME community actively debated supporting 
 
 ## Use `MediaKeySession.update()` for Embedded Keys
 
-Rather than introducing new session management APIs or relaxing `generateRequest()`, the application can use the existing [`MediaKeySession.update()`](https://www.w3.org/TR/encrypted-media-2/#dom-mediakeysession-update) method to pass in-band initialization data (`initData` / PSSH boxes containing embedded keys) directly to an active `MediaKeySession` that holds the Root Key (an approach originally discussed in [Issue #132](https://github.com/w3c/encrypted-media/issues/132#issuecomment-195427458)).
+Rather than introducing new session management APIs or relaxing `generateRequest()`, the application can use the existing [`MediaKeySession.update()`](https://w3c.github.io/encrypted-media/#dom-mediakeysession-update) method to pass a Key System-specific message containing embedded key(s) directly to an active `MediaKeySession` that holds the Root Key (an approach originally discussed in [Issue #132](https://github.com/w3c/encrypted-media/issues/132#issuecomment-195427458)).
+
+Because `update()`'s `response` payload is Key System-specific and transport-agnostic, this works regardless of how the embedded key message is delivered — for example, inside an in-band `moof` PSSH box (surfaced via the `encrypted` event), in a manifest, or over an out-of-band channel.
 
 ### **Workflow**
 
-* When the application encounters `initData` requiring a Root Key (e.g., at the start of playback or when the Root Key rotates), it creates a `MediaKeySession`, calls `generateRequest(initDataType, initData)`, fetches the root license from the license server, and provides it via `update(license)`.
-* When the application subsequently encounters in-band `initData` containing embedded keys (identified via PSSH inspection or manifest signaling), it calls `update(initData)` directly on the existing root `MediaKeySession`.
+* When the application needs a Root Key (e.g., at the start of playback or when the Root Key rotates), it creates a `MediaKeySession`, calls `generateRequest(initDataType, initData)`, fetches the root license from the license server, and provides it via `update(license)`.
+* When the application subsequently obtains a Key System-specific message containing embedded key(s) (for example, extracted from an in-band `moof` PSSH box — or the raw `initData` directly if accepted by that Key System — or obtained from a manifest), it calls `update(embeddedKeyMessage)` on the existing root `MediaKeySession` once the Root Key has been established.
 * The CDM decrypts the embedded content key(s) locally using the Root Key, updates the session's `keyStatuses`, and fires a `keystatuseschange` event without queuing any outbound `message` event.
 
 ```javascript
 let rootSession = null;
+let rootKeyReady = null;
 
 video.addEventListener('encrypted', async (event) => {
   const { initDataType, initData } = event;
@@ -88,32 +91,46 @@ video.addEventListener('encrypted', async (event) => {
   if (isRootKeyInitData(initData)) {
     // 1. Initial setup (or Root Key rotation): standard license exchange
     rootSession = mediaKeys.createSession();
-    rootSession.addEventListener('message', async (msgEvent) => {
-      const license = await fetchLicenseFromServer(msgEvent.message);
-      await rootSession.update(license);
+    rootKeyReady = new Promise((resolve, reject) => {
+      rootSession.addEventListener('message', async (msgEvent) => {
+        try {
+          const license = await fetchLicenseFromServer(msgEvent.message);
+          await rootSession.update(license);
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, { once: true });
     });
     await rootSession.generateRequest(initDataType, initData);
   } else {
-    // 2. High-frequency Embedded Key rotation (e.g., in-band moof PSSH):
-    //    Pass initData directly to the existing root session — no server request!
-    await rootSession.update(initData);
+    // 2. High-frequency Embedded Key rotation (e.g., from in-band moof PSSH):
+    //    Wait for the root license, then pass the Key System-specific embedded key
+    //    message (or initData directly if accepted by the Key System) to the root
+    //    session — no server request!
+    await rootKeyReady;
+    const embeddedKeyMessage = extractEmbeddedKeyMessage(initData);
+    await rootSession.update(embeddedKeyMessage);
   }
 });
 ```
 
-Note that this proposal focuses on the workflow where the Root Key is acquired via the EME license request flow (or loaded from a persistent session), which initializes a callable `MediaKeySession`. When the Root Key is baked into the client or acquired via a side channel outside of EME, there is no existing initialized `MediaKeySession` on which to call `update(initData)`. Since it is currently unclear what the baked-in or side-channel key workflow would look like under this approach, we leave those cases to future discussion.
+Note that this proposal focuses on the workflow where the Root Key is acquired via the EME license request flow into a `"temporary"` `MediaKeySession`. Two cases are left to future discussion:
+
+* **Baked-in or side-channel Root Keys:** When the Root Key is baked into the client or acquired outside of EME, there is no existing initialized `MediaKeySession` on which to call `update()`.
+* **Loaded `"persistent-license"` root sessions:** In `MediaKeySession.update()` Step 7.7.2, a `"persistent-license"` session requires a persistable license in `sanitized response` (and persists it) or rejects with `TypeError`, so delivering ephemeral, non-persisted embedded keys into a `"persistent-license"` session may require Key System-specific handling or a future spec clarification.
 
 ## EME Spec Compatibility of `update()`
 
-This workflow aligns with the existing normative steps of [`MediaKeySession.update(response)`](https://www.w3.org/TR/encrypted-media-2/#dom-mediakeysession-update) in the EME specification and requires no WebIDL or normative algorithm changes:
+This workflow aligns with the existing normative steps of [`MediaKeySession.update(response)`](https://w3c.github.io/encrypted-media/#dom-mediakeysession-update) in the EME Editor's Draft and requires no WebIDL or normative algorithm changes:
 
 * **Method Definition:** `update()` *"Provides messages, including licenses, to the CDM."*
-  * **Mapping:** In-band `initData` containing encrypted embedded keys is treated as a Key System-specific message.
-* **Step 6.1:** *"If sanitized response contains a license or key(s)..."*
-  * **Mapping:** Although `initData` is not a full server license, it contains encrypted content keys, satisfying this condition.
-* **Step 6.3:** *"If another message needs to be sent... execute the following steps..."*
+  * **Mapping:** A Key System-specific message containing encrypted embedded keys (whether extracted from a `moof` PSSH, obtained from a manifest, or delivered via another mechanism) is a Key System-specific message.
+* **Step 7.7.2:** *"If `sanitized response` contains a license or key(s)..."*
+  * **Mapping:** Although the payload is not a server license response, it contains encrypted content key(s), satisfying this condition (and for `"temporary"` sessions, processing proceeds without storing session data).
+* **Step 7.7.3:** *"If a message needs to be sent, execute the following steps..."*
   * **Mapping:** Because the CDM decrypts the embedded key locally using the Root Key, no outbound message needs to be sent, and no `message` event is queued.
-* **Step 8:** *"If the set of keys known to the CDM for this object changed or the status of any key(s) changed, run the Update Key Statuses algorithm..."*
+* **Step 7.8 (Step 7.8.1 → Otherwise → Step 1):** *"If the set of keys `known` to the `CDM` for this object changed or the status of any key(s) changed, run the `Update Key Statuses` algorithm..."*
   * **Mapping:** After decrypting the embedded key(s), the CDM updates `keyStatuses` and fires `keystatuseschange`.
 
 ## Handling Key Accumulation in Long-Lived Sessions
@@ -125,14 +142,14 @@ Passing a continuous stream of ephemeral embedded keys into a single `MediaKeySe
 
 ## Summary of EME Spec Changes
 
-* **No Normative Changes Required:** Unsolicited `update()` calls on an initialized `MediaKeySession` are already permitted by the EME specification.
-* **Non-Normative Note on `MediaKeySession.update()`:** The current specification prose frequently refers to the data passed to `update(response)` as a `"response"` or `"license"` from a license server, which can be unclear when passing in-band `initData`. We propose adding a non-normative note to `MediaKeySession.update()` clarifying that `response` may also include in-band initialization data containing embedded keys for local key rotation by the CDM.
+* **No Normative Changes Required:** Unsolicited `update()` calls on an initialized `MediaKeySession` are already permitted by the EME specification, and `Key` already requires decryption keys to be provided via `update()`.
+* **Non-Normative Notes on `MediaKeySession.update()` ([PR #649](https://github.com/w3c/encrypted-media/pull/649)):** The current specification prose frequently refers to the data passed to `update(response)` as a `"response"` or `"license"` from a license server. We add non-normative notes to `MediaKeySession.update()` clarifying that `response` can also be provided without a preceding `message` event, such as a Key System-specific message containing embedded key(s) for key rotation. Keeping these notes decoupled from `Initialization Data` keeps `update()` transport-agnostic and avoids modifying the `Initialization Data` definition.
 
 ## Review on Requirements
 
 * **Compatibility**: Uses the existing `MediaKeySession.update()` method with zero breaking changes to `generateRequest()` or existing session lifecycle behavior.
 * **Simplicity**: Keeps CDM and browser implementations simple by managing the Root Key and its associated Embedded Keys within a single `MediaKeySession`, avoiding parent-child session tracking while giving the player explicit control over which root session receives the embedded key.
-* **Interoperability**: Works across key systems and aligns with how single-session embedded key rotation is handled on platforms such as Android `MediaDrm`.
+* **Interoperability**: Works across key systems and aligns with how single-session key rotation is handled on platforms such as Android `MediaDrm` and WebKit's FairPlay implementation.
 
 ## Alternative ideas in previous discussions
 
